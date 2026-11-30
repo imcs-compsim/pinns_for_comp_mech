@@ -1082,7 +1082,15 @@ class CirclewithHole(object):
 
 class QuarterCirclewithHole(object):
     def __init__(
-        self, center, inner_radius, outer_radius, mesh_size=0.15, gmsh_options=None
+        self,
+        center,
+        inner_radius,
+        outer_radius,
+        mesh_size=0.15,
+        gmsh_options=None,
+        transfinite=False,
+        n_radial=None,
+        n_angular=None,
     ):
         """
         Initializes a quarter-circle annulus geometry definition.
@@ -1099,12 +1107,33 @@ class QuarterCirclewithHole(object):
             Relative mesh-size factor used during mesh generation.
         gmsh_options : dict, optional
             Additional Gmsh options applied before mesh generation.
+        transfinite : bool, optional
+            Whether to generate a structured transfinite quadrilateral mesh.
+        n_radial : int, optional
+            Number of elements in the radial direction. Required when
+            ``transfinite`` is true.
+        n_angular : int, optional
+            Number of elements in the circumferential direction. Required when
+            ``transfinite`` is true.
         """
         self.center = center
         self.inner_radius = inner_radius
         self.outer_radius = outer_radius
         self.mesh_size = mesh_size
         self.gmsh_options = gmsh_options
+        self.transfinite = transfinite
+        self.n_radial = n_radial
+        self.n_angular = n_angular
+
+        if self.transfinite:
+            if not isinstance(self.n_radial, int) or self.n_radial < 1:
+                raise ValueError(
+                    "n_radial must be a positive integer for transfinite meshing."
+                )
+            if not isinstance(self.n_angular, int) or self.n_angular < 1:
+                raise ValueError(
+                    "n_angular must be a positive integer for transfinite meshing."
+                )
 
     def generateGmshModel(self, visualize_mesh=False):
         """
@@ -1159,9 +1188,42 @@ class QuarterCirclewithHole(object):
         # subtract the small disk from the large one
         s4, ss4 = factory.cut([(2, s2)], [(2, s1)])
         # intersect it with the rectangle
-        factory.intersect(s4, [(2, s3)])
+        quarter_annulus, _ = factory.intersect(s4, [(2, s3)])
 
         gmsh_model.occ.synchronize()
+
+        if self.transfinite:
+            surface_tags = [tag for dim, tag in quarter_annulus if dim == 2]
+            if len(surface_tags) != 1:
+                raise RuntimeError(
+                    "Expected one surface for the quarter-annulus geometry, "
+                    f"but found {len(surface_tags)}."
+                )
+
+            surface_tag = surface_tags[0]
+            boundary_curves = gmsh_model.getBoundary([(2, surface_tag)], oriented=False)
+            radial_curves = []
+            angular_curves = []
+            for dim, curve_tag in boundary_curves:
+                curve_type = gmsh_model.getType(dim, curve_tag)
+                if curve_type == "Line":
+                    radial_curves.append(curve_tag)
+                elif curve_type in {"Circle", "Ellipse"}:
+                    angular_curves.append(curve_tag)
+
+            if len(radial_curves) != 2 or len(angular_curves) != 2:
+                raise RuntimeError(
+                    "Expected two radial lines and two circular arcs for "
+                    "transfinite quarter-annulus meshing."
+                )
+
+            for curve_tag in radial_curves:
+                gmsh_model.mesh.setTransfiniteCurve(curve_tag, self.n_radial + 1)
+            for curve_tag in angular_curves:
+                gmsh_model.mesh.setTransfiniteCurve(curve_tag, self.n_angular + 1)
+
+            gmsh_model.mesh.setTransfiniteSurface(surface_tag)
+            gmsh_model.mesh.setRecombine(2, surface_tag)
 
         # generate mesh
         gmsh_model.mesh.generate(2)

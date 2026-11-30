@@ -12,8 +12,9 @@ applied to the inner radius. The pressure is applied incrementally in load steps
 In each load step the model is trained using the Adam optimizer with an exponentially
 decaying learning rate.
 
-Results are exported as VTU files for post-processing, while errors, timings,
-and loss information are also saved.
+Results are exported as VTU files for post-processing and compared with the
+provided FEM reference solutions, including Cartesian and polar stress fields.
+Errors, timings, and loss information are also saved.
 """
 
 import os
@@ -76,13 +77,16 @@ time_dict["meshing"].append(time.time())
 center = [0, 0, 0]
 inner_radius = 1
 outer_radius = 2
-gmsh_options = {"General.Terminal": 1, "Mesh.Algorithm": 11}
+gmsh_options = {"General.Terminal": 1}
 quarter_circle_with_hole = QuarterCirclewithHole(
     center=center,
     inner_radius=inner_radius,
     outer_radius=outer_radius,
-    mesh_size=0.2,
+    mesh_size=0.1,
     gmsh_options=gmsh_options,
+    transfinite=True,
+    n_radial=25,
+    n_angular=50,
 )
 gmsh_model = quarter_circle_with_hole.generateGmshModel(visualize_mesh=False)
 time_dict["meshing"].append(time.time())
@@ -186,11 +190,13 @@ def potential_energy(
         Any: Computed value returned by `potential_energy`.
     """
     # Internal energy
-    internal_energy_density = strain_energy_neo_hookean_2d(inputs, outputs)
+    internal_energy_density = strain_energy_neo_hookean_2d(inputs, outputs)[
+        beg_pde:beg_boundary
+    ]
     internal_energy = (
         global_element_weights_t[:, 0:1]
         * global_element_weights_t[:, 1:2]
-        * (internal_energy_density[beg_pde:beg_boundary])
+        * internal_energy_density
         * jacobian_t
     )
     # External work
@@ -254,22 +260,25 @@ net.apply_output_transform(output_transform)
 model = dde.Model(data, net)
 
 # Set the training parameters
-steps = 10  # try also 20, 40
+steps = 1  # 10
 max_pressure = 10
 model_path = str(Path(__file__).parent)
 simulation_case = f"Lame_problem_quarter_nonlinear_incremental_exponential_decay"
 learning_rate_adam = 1e-3
 learning_rate_total_decay = 1e-3
-adam_iterations = 50000
+adam_iterations = 5000  # 50000
 exponential_decay = learning_rate_total_decay ** (1 / 5000)
 lbfgs_iterations = 0
-earlystopping = True
+relaxation_adam_iterations = 0  # avoid undefined variable in naming
+relaxation_lbfgs_iterations = 0  # avoid undefined variable in naming
+relaxation = False
+earlystopping = False
 earlystopping_choice = "weightsbiases"  # "loss" or "weightsbiases"
 time_dict["setup"].append(time.time())
 
 # Create error lists to store relative L2 errors
-rel_err_l2_disp = []
-rel_err_l2_stress = []
+rel_l2_error_disp_nodal_integrated = []
+rel_l2_error_stress_nodal_integrated = []
 l2_iteration = []
 
 # Define the early stopping callback
@@ -283,13 +292,37 @@ if earlystopping:
     else:
         raise ValueError("The specified stopping choice is not implemented or correct.")
 
+# Optional relaxation step before incremental loading
+if relaxation:
+    time_dict["relaxation_compiling"].append(time.time())
+    current_pressure = max_pressure / steps
+    relaxation_adam_iterations = 1000
+    print(f"\nTraining for a pressure of {current_pressure}.\n")
+    model.compile("adam", lr=learning_rate_adam)
+    time_dict["relaxation_compiling"].append(time.time())
+    time_dict["relaxation_training"].append(time.time())
+    losshistory, train_state = model.train(
+        iterations=relaxation_adam_iterations, display_every=100
+    )
+    time_dict["relaxation_training"].append(time.time())
+
+    time_dict["relaxation_compiling"].append(time.time())
+    relaxation_lbfgs_iterations = 1000
+    dde.optimizers.config.set_LBFGS_options(maxiter=relaxation_lbfgs_iterations)
+    model.compile("L-BFGS")
+    time_dict["relaxation_compiling"].append(time.time())
+    time_dict["relaxation_training"].append(time.time())
+    losshistory, train_state = model.train(display_every=1000)
+    time_dict["relaxation_training"].append(time.time())
+
 # Train the network in an incremental manner and predict the results in each load step
 for i in range(steps):
     current_pressure = max_pressure / steps * (i + 1)
     print(f"\nTraining for a pressure of {current_pressure}.\n")
     time_dict["simulation_compiling_adam"].append(time.time())
     model.compile(
-        "adam", lr=learning_rate_adam, decay=("exponential", exponential_decay)
+        "adam",
+        lr=learning_rate_adam,  # decay=("exponential", exponential_decay)
     )
     time_dict["simulation_compiling_adam"].append(time.time())
     time_dict["simulation_training_adam"].append(time.time())
@@ -356,145 +389,206 @@ for i in range(steps):
         )
     )
 
-    # Compare the results with the FEM reference
-    # if any(abs(shear_load * 1000 - i) <= 1e-12 for i in range(1, 11)):
-    #     fem_path = (
-    #         str(Path(__file__).parents[3])
-    #         + "/fem_references/paper-epinn-data-reference"
-    #     )
-    #     fem_reference = pv.read(
-    #         fem_path
-    #         + f"/2d_bending_beam/fem_reference_2d_bending_beam_{int(round(shear_load * 1e3)):02}.vtu"
-    #     )
-    #     points_fem = fem_reference.points
-    #     displacement_fem = fem_reference.point_data["displacement"]
-    #     cauchy_stress_fem = fem_reference.point_data["nodal_cauchy_stresses_xyz"]
+    # Compare the results with the FEM reference at the available integer loads
+    reference_index = int(round(current_pressure))
+    if np.isclose(current_pressure, reference_index) and 1 <= reference_index <= 10:
+        fem_path = (
+            Path(__file__).parents[3]
+            / "fem_references"
+            / "paper-epinn-data-reference"
+            / "2d_pressure_lame"
+        )
+        fem_reference = pv.read(
+            fem_path / f"fem_reference_2d_pressure_lame_{reference_index:02}.vtu"
+        )
+        points_fem = fem_reference.points
+        displacement_fem = fem_reference.point_data["displacement"]
+        cauchy_stress_fem = fem_reference.point_data["nodal_cauchy_stresses_xyz"]
 
-    #     # Compute predictions on FEM nodes
-    #     displacement_pred_on_fem_mesh = model.predict(points_fem[:, 0:2])
-    #     (
-    #         sigma_xx_pred_on_fem_mesh,
-    #         sigma_yy_pred_on_fem_mesh,
-    #         sigma_xy_pred_on_fem_mesh,
-    #         _,
-    #     ) = model.predict(points_fem[:, 0:2], operator=cauchy_stress_2D)
-    #     cauchy_stress_pred_on_fem_mesh = np.column_stack(
-    #         (
-    #             sigma_xx_pred_on_fem_mesh,
-    #             sigma_yy_pred_on_fem_mesh,
-    #             np.zeros_like(sigma_xx_pred_on_fem_mesh),
-    #             sigma_xy_pred_on_fem_mesh,
-    #             np.zeros_like(sigma_xx_pred_on_fem_mesh),
-    #             np.zeros_like(sigma_xx_pred_on_fem_mesh),
-    #         )
-    #     )
-    #     tensor_cauchy_stress_pred_on_fem_mesh = np.transpose(
-    #         np.array(
-    #             [
-    #                 [
-    #                     sigma_xx_pred_on_fem_mesh.flatten(),
-    #                     sigma_xy_pred_on_fem_mesh.flatten(),
-    #                 ],
-    #                 [
-    #                     sigma_xy_pred_on_fem_mesh.flatten(),
-    #                     sigma_yy_pred_on_fem_mesh.flatten(),
-    #                 ],
-    #             ]
-    #         ),
-    #         (2, 0, 1),
-    #     )
-    #     tensor_cauchy_stress_fem = np.array(
-    #         [
-    #             [
-    #                 cauchy_stress_fem[:, 0],
-    #                 cauchy_stress_fem[:, 3],
-    #                 cauchy_stress_fem[:, 3],
-    #                 cauchy_stress_fem[:, 1],
-    #             ]
-    #         ]
-    #     ).T.reshape(-1, 2, 2)
+        # Compute predictions on FEM nodes
+        displacement_pred_on_fem_mesh = model.predict(points_fem[:, 0:2])
+        (
+            sigma_xx_pred_on_fem_mesh,
+            sigma_yy_pred_on_fem_mesh,
+            sigma_xy_pred_on_fem_mesh,
+            _,
+        ) = model.predict(points_fem[:, 0:2], operator=cauchy_stress_2D)
+        cauchy_stress_pred_on_fem_mesh = np.column_stack(
+            (
+                sigma_xx_pred_on_fem_mesh,
+                sigma_yy_pred_on_fem_mesh,
+                np.zeros_like(sigma_xx_pred_on_fem_mesh),
+                sigma_xy_pred_on_fem_mesh,
+                np.zeros_like(sigma_xx_pred_on_fem_mesh),
+                np.zeros_like(sigma_xx_pred_on_fem_mesh),
+            )
+        )
+        (
+            sigma_rr_pred_on_fem_mesh,
+            sigma_thetatheta_pred_on_fem_mesh,
+            sigma_rtheta_pred_on_fem_mesh,
+        ) = polar_transformation_2d(
+            sigma_xx_pred_on_fem_mesh,
+            sigma_yy_pred_on_fem_mesh,
+            sigma_xy_pred_on_fem_mesh,
+            points_fem,
+        )
+        cauchy_stress_polar_pred_on_fem_mesh = np.column_stack(
+            (
+                sigma_rr_pred_on_fem_mesh,
+                sigma_thetatheta_pred_on_fem_mesh,
+                np.zeros_like(sigma_rr_pred_on_fem_mesh),
+                sigma_rtheta_pred_on_fem_mesh,
+                np.zeros_like(sigma_rr_pred_on_fem_mesh),
+                np.zeros_like(sigma_rr_pred_on_fem_mesh),
+            )
+        )
+        (
+            sigma_rr_fem,
+            sigma_thetatheta_fem,
+            sigma_rtheta_fem,
+        ) = polar_transformation_2d(
+            cauchy_stress_fem[:, 0:1],
+            cauchy_stress_fem[:, 1:2],
+            cauchy_stress_fem[:, 3:4],
+            points_fem,
+        )
+        cauchy_stress_polar_fem = np.column_stack(
+            (
+                sigma_rr_fem,
+                sigma_thetatheta_fem,
+                cauchy_stress_fem[:, 2],
+                sigma_rtheta_fem,
+                cauchy_stress_fem[:, 4],
+                cauchy_stress_fem[:, 5],
+            )
+        )
+        tensor_cauchy_stress_pred_on_fem_mesh = np.transpose(
+            np.array(
+                [
+                    [
+                        sigma_xx_pred_on_fem_mesh.flatten(),
+                        sigma_xy_pred_on_fem_mesh.flatten(),
+                    ],
+                    [
+                        sigma_xy_pred_on_fem_mesh.flatten(),
+                        sigma_yy_pred_on_fem_mesh.flatten(),
+                    ],
+                ]
+            ),
+            (2, 0, 1),
+        )
+        tensor_cauchy_stress_fem = np.array(
+            [
+                [
+                    cauchy_stress_fem[:, 0],
+                    cauchy_stress_fem[:, 3],
+                    cauchy_stress_fem[:, 3],
+                    cauchy_stress_fem[:, 1],
+                ]
+            ]
+        ).T.reshape(-1, 2, 2)
 
-    #     # Compute relative L2-error
-    #     volume_integral = fem_reference.copy()
-    #     volume_integral.point_data["squared_error_disp"] = (
-    #         np.linalg.norm(displacement_pred_on_fem_mesh - displacement_fem, axis=1)
-    #         ** 2
-    #     )
-    #     volume_integral.point_data["squared_disp"] = (
-    #         np.linalg.norm(displacement_fem, axis=1) ** 2
-    #     )
-    #     volume_integral.point_data["squared_error_stress"] = (
-    #         np.linalg.norm(
-    #             tensor_cauchy_stress_pred_on_fem_mesh - tensor_cauchy_stress_fem,
-    #             axis=(1, 2),
-    #             ord="fro",
-    #         )
-    #         ** 2
-    #     )
-    #     volume_integral.point_data["squared_stress"] = (
-    #         np.linalg.norm(tensor_cauchy_stress_fem, axis=(1, 2), ord="fro") ** 2
-    #     )
-    #     volume_integral = volume_integral.integrate_data()
-    #     l2_iteration.append(train_state.step)
-    #     rel_err_l2_disp.append(
-    #         np.sqrt(
-    #             volume_integral.point_data["squared_error_disp"][0]
-    #             / volume_integral.point_data["squared_disp"][0]
-    #         )
-    #     )
-    #     print(f"Relative L2 error for displacement:   {rel_err_l2_disp[-1]}")
-    #     rel_err_l2_stress.append(
-    #         np.sqrt(
-    #             volume_integral.point_data["squared_error_stress"][0]
-    #             / volume_integral.point_data["squared_stress"][0]
-    #         )
-    #     )
-    #     print(f"Relative L2 error for stress:         {rel_err_l2_stress[-1]}")
+        # Compute relative L2-error
+        volume_integral = fem_reference.copy()
+        volume_integral.point_data["squared_error_disp"] = (
+            np.linalg.norm(displacement_pred_on_fem_mesh - displacement_fem, axis=1)
+            ** 2
+        )
+        volume_integral.point_data["squared_disp"] = (
+            np.linalg.norm(displacement_fem, axis=1) ** 2
+        )
+        volume_integral.point_data["squared_error_stress"] = (
+            np.linalg.norm(
+                tensor_cauchy_stress_pred_on_fem_mesh - tensor_cauchy_stress_fem,
+                axis=(1, 2),
+                ord="fro",
+            )
+            ** 2
+        )
+        volume_integral.point_data["squared_stress"] = (
+            np.linalg.norm(tensor_cauchy_stress_fem, axis=(1, 2), ord="fro") ** 2
+        )
+        volume_integral = volume_integral.integrate_data()
+        l2_iteration.append(train_state.step)
+        rel_l2_error_disp_nodal_integrated.append(
+            np.sqrt(
+                volume_integral.point_data["squared_error_disp"][0]
+                / volume_integral.point_data["squared_disp"][0]
+            )
+        )
+        print(
+            "Relative continuum L2 error "
+            f"(nodal displacement interpolation): {rel_l2_error_disp_nodal_integrated[-1]}"
+        )
+        rel_l2_error_stress_nodal_integrated.append(
+            np.sqrt(
+                volume_integral.point_data["squared_error_stress"][0]
+                / volume_integral.point_data["squared_stress"][0]
+            )
+        )
+        print(
+            "Relative continuum L2 error "
+            f"(nodal stress interpolation):       {rel_l2_error_stress_nodal_integrated[-1]}"
+        )
 
-    #     # Compute mean absolute error
-    #     print(
-    #         f"Mean absolute error for displacement: {np.linalg.norm(displacement_pred_on_fem_mesh - displacement_fem) / len(displacement_fem)}"
-    #     )
-    #     print(
-    #         f"Mean absolute error for stress:       {np.mean(np.linalg.norm(tensor_cauchy_stress_pred_on_fem_mesh - tensor_cauchy_stress_fem, axis=(1, 2), ord='fro'))}"
-    #     )
+        # Compute mean absolute error
+        print(
+            f"Mean absolute error for displacement: {np.linalg.norm(displacement_pred_on_fem_mesh - displacement_fem) / len(displacement_fem)}"
+        )
+        print(
+            f"Mean absolute error for stress:       {np.mean(np.linalg.norm(tensor_cauchy_stress_pred_on_fem_mesh - tensor_cauchy_stress_fem, axis=(1, 2), ord='fro'))}"
+        )
 
-    #     # Create output with relative pointwise errors
-    #     fem_reference.point_data["displacement_prediction"] = np.hstack(
-    #         (
-    #             displacement_pred_on_fem_mesh,
-    #             np.zeros_like(displacement_pred_on_fem_mesh[:, 0:1]),
-    #         )
-    #     )
-    #     fem_reference.point_data["cauchy_stresses_prediction"] = (
-    #         cauchy_stress_pred_on_fem_mesh
-    #     )
-    #     fem_reference.point_data["absolute_displacement_error"] = np.hstack(
-    #         (
-    #             abs(displacement_pred_on_fem_mesh - displacement_fem),
-    #             np.zeros_like(displacement_pred_on_fem_mesh[:, 0:1]),
-    #         )
-    #     )
-    #     fem_reference.point_data["absolute_cauchy_stress_error"] = abs(
-    #         cauchy_stress_pred_on_fem_mesh - cauchy_stress_fem
-    #     )
-    #     fem_reference.point_data["relative_displacement_error"] = np.divide(
-    #         np.abs(displacement_pred_on_fem_mesh - displacement_fem),
-    #         np.abs(displacement_fem),
-    #         out=np.zeros_like(displacement_fem, dtype=float),
-    #         where=displacement_fem != 0,
-    #     )
-    #     fem_reference.point_data["relative_cauchy_stress_error"] = np.divide(
-    #         np.abs(cauchy_stress_pred_on_fem_mesh - cauchy_stress_fem),
-    #         np.abs(cauchy_stress_fem),
-    #         out=np.zeros_like(cauchy_stress_fem, dtype=float),
-    #         where=cauchy_stress_fem != 0,
-    #     )
-    #     file_path_fem_compare = os.path.join(
-    #         model_path,
-    #         f"{simulation_case}_fem_compare_{int(round(shear_load * 1e3)):02}",
-    #     )
-    #     fem_reference.save(f"{file_path_fem_compare}.vtu")
+        # Create output with relative pointwise errors
+        fem_reference.point_data["displacement_prediction"] = np.hstack(
+            (
+                displacement_pred_on_fem_mesh,
+                np.zeros_like(displacement_pred_on_fem_mesh[:, 0:1]),
+            )
+        )
+        fem_reference.point_data["cauchy_stresses_prediction"] = (
+            cauchy_stress_pred_on_fem_mesh
+        )
+        fem_reference.point_data["cauchy_stresses_polar_prediction"] = (
+            cauchy_stress_polar_pred_on_fem_mesh
+        )
+        fem_reference.point_data["cauchy_stresses_polar_fem"] = cauchy_stress_polar_fem
+        fem_reference.point_data["absolute_displacement_error"] = np.hstack(
+            (
+                abs(displacement_pred_on_fem_mesh - displacement_fem),
+                np.zeros_like(displacement_pred_on_fem_mesh[:, 0:1]),
+            )
+        )
+        fem_reference.point_data["absolute_cauchy_stress_error"] = abs(
+            cauchy_stress_pred_on_fem_mesh - cauchy_stress_fem
+        )
+        fem_reference.point_data["absolute_cauchy_stress_polar_error"] = np.abs(
+            cauchy_stress_polar_pred_on_fem_mesh - cauchy_stress_polar_fem
+        )
+        fem_reference.point_data["relative_displacement_error"] = np.divide(
+            np.abs(displacement_pred_on_fem_mesh - displacement_fem),
+            np.abs(displacement_fem),
+            out=np.zeros_like(displacement_fem, dtype=float),
+            where=displacement_fem != 0,
+        )
+        fem_reference.point_data["relative_cauchy_stress_error"] = np.divide(
+            np.abs(cauchy_stress_pred_on_fem_mesh - cauchy_stress_fem),
+            np.abs(cauchy_stress_fem),
+            out=np.zeros_like(cauchy_stress_fem, dtype=float),
+            where=cauchy_stress_fem != 0,
+        )
+        fem_reference.point_data["relative_cauchy_stress_polar_error"] = np.divide(
+            np.abs(cauchy_stress_polar_pred_on_fem_mesh - cauchy_stress_polar_fem),
+            np.abs(cauchy_stress_polar_fem),
+            out=np.zeros_like(cauchy_stress_polar_fem, dtype=float),
+            where=cauchy_stress_polar_fem != 0,
+        )
+        file_path_fem_compare = os.path.join(
+            model_path,
+            f"{simulation_case}_fem_compare_{reference_index:02}",
+        )
+        fem_reference.save(f"{file_path_fem_compare}.vtu")
 
     # Save compared results
     file_path = os.path.join(
@@ -588,6 +682,23 @@ with open(
         f"Building element information:         {(time_dict['element_information'][1] - time_dict['element_information'][0]):8.3f}",
         file=text_file,
     )
+    if relaxation:
+        print(
+            f"Relaxation compilation (adam):        {(time_dict['relaxation_compiling'][1] - time_dict['relaxation_compiling'][0]):8.3f}",
+            file=text_file,
+        )
+        print(
+            f"Relaxation training (adam):           {(time_dict['relaxation_training'][1] - time_dict['relaxation_training'][0]):8.3f}",
+            file=text_file,
+        )
+        print(
+            f"Relaxation compilation (L-BFGS):      {(time_dict['relaxation_compiling'][3] - time_dict['relaxation_compiling'][2]):8.3f}",
+            file=text_file,
+        )
+        print(
+            f"Relaxation training (L-BFGS):         {(time_dict['relaxation_training'][3] - time_dict['relaxation_training'][2]):8.3f}",
+            file=text_file,
+        )
     if steps > 1:
         for i in range(steps):
             print(f"----------------------------------------------", file=text_file)
